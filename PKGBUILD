@@ -1,6 +1,6 @@
 # Maintainer: Philipp Weiss <philipp.andre.weiss@gmail.com>
 pkgname=recgif
-pkgver=1.0.0
+pkgver=1.0.1
 pkgrel=1
 pkgdesc="Simple X11 rectangle GIF screen recorder (drag-select, record, export)"
 arch=('any')
