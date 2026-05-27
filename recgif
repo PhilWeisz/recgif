@@ -372,8 +372,8 @@ class ControlBar(Gtk.Window):
         self.border.set_recording(False)  # back to green; selection stays framed
         if self.proc is not None and self.proc.poll() is None:
             try:
-                self.proc.stdin.write(b"q")
-                self.proc.stdin.flush()
+                self.proc.stdin.write(b"q") # pyright: ignore[reportOptionalMemberAccess]
+                self.proc.stdin.flush() # pyright: ignore[reportOptionalMemberAccess]
                 self.proc.wait(timeout=5)
             except (BrokenPipeError, OSError):
                 pass
