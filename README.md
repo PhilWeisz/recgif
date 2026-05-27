@@ -70,4 +70,4 @@ recgif -o ~/Videos     # default folder for the save dialog
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT LICENSE.
