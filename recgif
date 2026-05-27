@@ -340,7 +340,7 @@ class ControlBar(Gtk.Window):
         cmd = [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
             "-f", "x11grab",
-            "-draw_mouse", "1" if self.opts.cursor else "0",
+            "-draw_mouse", "1" if self.opts.mouse else "0",
             "-framerate", str(self.opts.fps),
             "-video_size", f"{w}x{h}",
             "-i", f"{display}+{x},{y}",
@@ -539,7 +539,7 @@ def parse_args(argv):
                    help="gifski quality 1-100 (default: 90)")
     p.add_argument("-c", "--countdown", type=int, default=3,
                    help="countdown seconds before recording (0 to disable)")
-    p.add_argument("--cursor", action="store_true",
+    p.add_argument("-m", "--mouse", action="store_true",
                    help="include the mouse cursor in the recording")
     p.add_argument("-f", "--format", choices=("gif", "mp4"), default="gif",
                    help="export format pre-selected in the save dialog (default: gif)")

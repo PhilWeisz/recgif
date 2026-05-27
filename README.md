@@ -47,7 +47,7 @@ install -Dm755 recgif /usr/local/bin/recgif
 recgif                 # drag a rectangle, then use the toolbar
 recgif --fps 20        # smoother (bigger files)
 recgif --format mp4    # pre-select MP4 in the save dialog
-recgif --cursor        # include the mouse pointer
+recgif --mouse         # include the mouse pointer
 recgif --countdown 0   # skip the countdown
 recgif -q 100          # max gifski quality
 recgif -o ~/Videos     # default folder for the save dialog
@@ -59,7 +59,7 @@ recgif -o ~/Videos     # default folder for the save dialog
 | `-q, --quality` | `90` | gifski quality (1–100, GIF only) |
 | `-c, --countdown` | `3` | seconds before capture (0 disables) |
 | `-f, --format` | `gif` | format pre-selected in the save dialog (`gif`/`mp4`) |
-| `--cursor` | off | include the mouse cursor |
+| `-m, --mouse` | off | include the mouse cursor |
 | `-o, --output-dir` | `~/Pictures` | save-dialog starting folder |
 
 ## Requirements
