@@ -1,0 +1,531 @@
+#!/usr/bin/env python3
+"""recgif — a simple X11 rectangle GIF screen recorder for Arch/Manjaro.
+
+Flow:
+  1. Drag a rectangle (via slop) to pick the screen region.
+  2. A small floating control bar appears (Rec / Stop / Rect / Save).
+  3. Rec  -> 3-2-1 countdown, then ffmpeg x11grab captures the region
+            to a lossless temp video. A red border frames the live region.
+  4. Stop -> finalizes the temp video; Save becomes active.
+  5. Rect -> reselect the region.
+  6. Save -> file chooser, then gifski converts the temp video to a GIF.
+
+Dependencies: python-gobject, gtk3, ffmpeg, slop, gifski.
+"""
+
+import argparse
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from datetime import datetime
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+
+try:
+    import cairo  # noqa: E402
+except ImportError:  # pragma: no cover
+    cairo = None
+
+APP_NAME = "recgif"
+BORDER_WIDTH = 3  # px of the red recording frame, drawn *outside* the capture rect
+
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+def die(msg, code=1):
+    print(f"{APP_NAME}: error: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def require(binary):
+    if shutil.which(binary) is None:
+        die(
+            f"'{binary}' not found in PATH. Install it first "
+            f"(e.g. `pacman -S {binary}` or via the AUR).",
+            127,
+        )
+
+
+def notify(summary, body=""):
+    if shutil.which("notify-send"):
+        try:
+            subprocess.Popen(
+                ["notify-send", "-a", APP_NAME, summary, body],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            pass
+
+
+def select_region():
+    """Run slop to drag-select a region. Returns (x, y, w, h) or None if cancelled."""
+    try:
+        out = subprocess.run(
+            ["slop", "-f", "%x %y %w %h"],
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError:
+        die("'slop' not found in PATH. Install it: `pacman -S slop`.", 127)
+    if out.returncode != 0:
+        return None
+    try:
+        x, y, w, h = (int(v) for v in out.stdout.split())
+    except ValueError:
+        return None
+    # x264/most encoders require even dimensions.
+    w -= w % 2
+    h -= h % 2
+    if w < 2 or h < 2:
+        return None
+    return (x, y, w, h)
+
+
+# --------------------------------------------------------------------------- #
+# Recording border — a click-through window that draws a ring *around* the
+# capture rect, so the frame itself never lands in the recording.
+# --------------------------------------------------------------------------- #
+class BorderOverlay(Gtk.Window):
+    def __init__(self):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.set_decorated(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_keep_above(True)
+        self.set_accept_focus(False)
+        self.set_focus_on_map(False)
+        self.set_type_hint(Gdk.WindowTypeHint.NOTIFICATION)
+        self.set_app_paintable(True)
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None:
+            self.set_visual(visual)
+        self._rect = (0, 0, 0, 0)  # the *inner* capture rect
+        self.connect("draw", self._on_draw)
+
+    def frame(self, x, y, w, h):
+        """Position the overlay so it rings the (x, y, w, h) capture rect."""
+        bw = BORDER_WIDTH
+        self._rect = (bw, bw, w, h)
+        self.move(x - bw, y - bw)
+        self.resize(w + 2 * bw, h + 2 * bw)
+        self.queue_draw()
+
+    def _on_draw(self, _widget, cr):
+        # Clear to fully transparent.
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.paint()
+        # Punch a transparent hole over the capture rect, leaving a red ring.
+        bw = BORDER_WIDTH
+        x, y, w, h = self._rect
+        cr.set_operator(cairo.OPERATOR_OVER)
+        cr.set_source_rgba(0.9, 0.1, 0.1, 0.95)
+        cr.set_line_width(bw)
+        # Stroke centred on the rect edge; half the width sits outside the hole.
+        cr.rectangle(x - bw / 2, y - bw / 2, w + bw, h + bw)
+        cr.stroke()
+        return False
+
+    def show_clickthrough(self):
+        self.show_all()
+        # Make the whole window transparent to input so clicks pass through.
+        win = self.get_window()
+        if win is not None and cairo is not None:
+            win.input_shape_combine_region(cairo.Region(), 0, 0)
+
+
+# --------------------------------------------------------------------------- #
+# Countdown overlay — centred number over the region, shown *before* capture.
+# --------------------------------------------------------------------------- #
+class CountdownOverlay(Gtk.Window):
+    def __init__(self):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.set_decorated(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_keep_above(True)
+        self.set_accept_focus(False)
+        self.set_app_paintable(True)
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None:
+            self.set_visual(visual)
+        self._label = Gtk.Label()
+        self.add(self._label)
+        self.connect("draw", self._on_draw)
+
+    def _on_draw(self, _widget, cr):
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.paint()
+        return False
+
+    def run(self, x, y, w, h, seconds, on_done):
+        """Show a counting overlay centred on the region, then call on_done()."""
+        size = max(48, min(w, h) // 3)
+        self.move(x + w // 2 - size, y + h // 2 - size)
+        self.resize(size * 2, size * 2)
+        self._remaining = seconds
+        self._tick(size, on_done)
+        self.show_all()
+
+    def _render(self, size):
+        self._label.set_markup(
+            f'<span foreground="#ffffff" font="{size}" weight="bold">'
+            f"{self._remaining}</span>"
+        )
+
+    def _tick(self, size, on_done):
+        if self._remaining <= 0:
+            self.hide()
+            on_done()
+            return
+        self._render(size)
+        self._remaining -= 1
+        GLib.timeout_add(1000, lambda: (self._tick(size, on_done), False)[1])
+
+
+# --------------------------------------------------------------------------- #
+# Control bar — the floating Rec / Stop / Rect / Save toolbar.
+# --------------------------------------------------------------------------- #
+class ControlBar(Gtk.Window):
+    def __init__(self, opts):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.opts = opts
+        self.set_title(APP_NAME)
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_keep_above(True)
+        self.set_type_hint(Gdk.WindowTypeHint.UTILITY)
+
+        self.region = None           # (x, y, w, h)
+        self.proc = None             # ffmpeg Popen while recording
+        self.tmpdir = tempfile.mkdtemp(prefix="recgif-")
+        self.video = os.path.join(self.tmpdir, "capture.mkv")
+        self.have_recording = False
+
+        self.border = BorderOverlay()
+
+        # --- widgets ---
+        eb = Gtk.EventBox()           # drag handle for the whole bar
+        self.add(eb)
+        eb.connect("button-press-event", self._on_drag)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        box.set_border_width(4)
+        eb.add(box)
+
+        self.btn_rec = Gtk.Button(label="● Rec")
+        self.btn_stop = Gtk.Button(label="■ Stop")
+        self.btn_rect = Gtk.Button(label="⌗ Rect")
+        self.btn_save = Gtk.Button(label="↓ Save")
+
+        ctx = self.btn_rec.get_style_context()
+        ctx.add_class("destructive-action")  # red-ish in most themes
+
+        self.btn_rec.connect("clicked", self.on_rec)
+        self.btn_stop.connect("clicked", self.on_stop)
+        self.btn_rect.connect("clicked", self.on_rect)
+        self.btn_save.connect("clicked", self.on_save)
+
+        for b in (self.btn_rec, self.btn_stop, self.btn_rect, self.btn_save):
+            box.pack_start(b, False, False, 0)
+
+        self.status = Gtk.Label(label="ready")
+        self.status.set_xalign(0)
+        box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL),
+                       False, False, 2)
+        box.pack_start(self.status, False, False, 4)
+
+        self.connect("destroy", self.on_quit)
+        self._set_state("selected")
+
+    # ----- window placement -------------------------------------------------
+    def _on_drag(self, _w, event):
+        if event.button == 1:
+            self.begin_move_drag(event.button, int(event.x_root),
+                                 int(event.y_root), event.time)
+
+    def place_near_region(self):
+        """Move the bar just below the region (or above if no room)."""
+        if self.region is None:
+            return
+        x, y, w, h = self.region
+        self.show_all()  # realize so we can read our own size
+        _, nat = self.get_preferred_size()
+        bw, bh = nat.width, nat.height
+        disp = self.get_screen()
+        sh = disp.get_height()
+        gap = BORDER_WIDTH + 8
+        px = x
+        py = y + h + gap
+        if py + bh > sh:
+            py = max(0, y - bh - gap)  # not enough room below -> go above
+        self.move(px, py)
+
+    # ----- state machine ----------------------------------------------------
+    def _set_state(self, state):
+        self.state = state
+        rec = state == "recording"
+        self.btn_rec.set_sensitive(not rec)
+        self.btn_rect.set_sensitive(not rec)
+        self.btn_stop.set_sensitive(rec)
+        self.btn_save.set_sensitive(self.have_recording and not rec)
+        labels = {
+            "selected": "ready — press Rec",
+            "recording": "● recording…",
+            "recorded": "stopped — Save to export GIF",
+            "saving": "saving GIF…",
+        }
+        self.status.set_text(labels.get(state, state))
+
+    def set_region(self, region):
+        self.region = region
+        self.border.frame(*region)
+        self.place_near_region()
+
+    # ----- Rect -------------------------------------------------------------
+    def on_rect(self, _btn=None):
+        self.hide()
+        self.border.hide()
+        while Gtk.events_pending():
+            Gtk.main_iteration()
+        region = select_region()
+        if region is None:
+            self.present()
+            return
+        self.set_region(region)
+        self.present()
+
+    # ----- Rec / countdown / capture ---------------------------------------
+    def on_rec(self, _btn=None):
+        if self.region is None:
+            return
+        x, y, w, h = self.region
+        if self.opts.countdown > 0:
+            self.iconify()  # get the bar out of the way during countdown
+            cd = CountdownOverlay()
+            cd.run(x, y, w, h, self.opts.countdown, self._start_capture)
+        else:
+            self._start_capture()
+
+    def _start_capture(self):
+        self.deiconify()
+        x, y, w, h = self.region
+        display = os.environ.get("DISPLAY", ":0")
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "x11grab",
+            "-draw_mouse", "1" if self.opts.cursor else "0",
+            "-framerate", str(self.opts.fps),
+            "-video_size", f"{w}x{h}",
+            "-i", f"{display}+{x},{y}",
+            "-c:v", "libx264", "-qp", "0", "-preset", "ultrafast",
+            "-pix_fmt", "yuv444p",
+            self.video,
+        ]
+        try:
+            self.proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+        except OSError as exc:
+            die(f"failed to launch ffmpeg: {exc}")
+        # If ffmpeg dies immediately (bad geometry, etc.) surface it.
+        time.sleep(0.25)
+        if self.proc.poll() is not None:
+            err = self.proc.stderr.read().decode(errors="replace").strip()
+            self.proc = None
+            self._error_dialog("Recording failed", err or "ffmpeg exited early.")
+            return
+        self.border.show_clickthrough()
+        self._set_state("recording")
+
+    # ----- Stop -------------------------------------------------------------
+    def on_stop(self, _btn=None):
+        self.border.hide()
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                self.proc.stdin.write(b"q")
+                self.proc.stdin.flush()
+                self.proc.wait(timeout=5)
+            except (BrokenPipeError, OSError):
+                pass
+            except subprocess.TimeoutExpired:
+                self.proc.send_signal(signal.SIGINT)
+                try:
+                    self.proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.proc.terminate()
+        self.proc = None
+        self.have_recording = (
+            os.path.exists(self.video) and os.path.getsize(self.video) > 0
+        )
+        self._set_state("recorded" if self.have_recording else "selected")
+        if not self.have_recording:
+            self._error_dialog("Nothing recorded",
+                               "The capture produced no data.")
+
+    # ----- Save / export ----------------------------------------------------
+    def on_save(self, _btn=None):
+        if not self.have_recording:
+            return
+        dialog = Gtk.FileChooserDialog(
+            title="Save GIF",
+            parent=self,
+            action=Gtk.FileChooserAction.SAVE,
+        )
+        dialog.add_buttons(
+            "_Cancel", Gtk.ResponseType.CANCEL,
+            "_Save", Gtk.ResponseType.ACCEPT,
+        )
+        dialog.set_do_overwrite_confirmation(True)
+        if self.opts.output_dir and os.path.isdir(self.opts.output_dir):
+            dialog.set_current_folder(self.opts.output_dir)
+        default = f"recgif-{datetime.now():%Y%m%d-%H%M%S}.gif"
+        dialog.set_current_name(default)
+        flt = Gtk.FileFilter()
+        flt.set_name("GIF image")
+        flt.add_pattern("*.gif")
+        dialog.add_filter(flt)
+
+        if dialog.run() == Gtk.ResponseType.ACCEPT:
+            path = dialog.get_filename()
+            if not path.lower().endswith(".gif"):
+                path += ".gif"
+            dialog.destroy()
+            self._export_async(path)
+        else:
+            dialog.destroy()
+
+    def _export_async(self, path):
+        self._set_state("saving")
+        for b in (self.btn_rec, self.btn_stop, self.btn_rect, self.btn_save):
+            b.set_sensitive(False)
+        threading.Thread(target=self._export_worker, args=(path,),
+                         daemon=True).start()
+
+    def _export_worker(self, path):
+        framedir = os.path.join(self.tmpdir, "frames")
+        os.makedirs(framedir, exist_ok=True)
+        err = None
+        try:
+            # Extract frames, then let gifski build a high-quality palette GIF.
+            subprocess.run(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                 "-i", self.video, "-vsync", "0",
+                 os.path.join(framedir, "f_%06d.png")],
+                check=True,
+            )
+            frames = sorted(
+                os.path.join(framedir, f)
+                for f in os.listdir(framedir) if f.endswith(".png")
+            )
+            if not frames:
+                raise RuntimeError("no frames extracted from capture")
+            subprocess.run(
+                ["gifski", "--fps", str(self.opts.fps),
+                 "--quality", str(self.opts.quality),
+                 "-o", path, *frames],
+                check=True,
+            )
+        except (subprocess.CalledProcessError, RuntimeError, OSError) as exc:
+            err = str(exc)
+        finally:
+            shutil.rmtree(framedir, ignore_errors=True)
+        GLib.idle_add(self._export_done, path, err)
+
+    def _export_done(self, path, err):
+        for b in (self.btn_rec, self.btn_stop, self.btn_rect, self.btn_save):
+            b.set_sensitive(True)
+        self._set_state("recorded")
+        if err:
+            self._error_dialog("Export failed", err)
+        else:
+            self.status.set_text(f"saved → {os.path.basename(path)}")
+            notify("GIF saved", path)
+        return False
+
+    # ----- misc -------------------------------------------------------------
+    def _error_dialog(self, primary, secondary=""):
+        d = Gtk.MessageDialog(
+            transient_for=self,
+            modal=True,
+            message_type=Gtk.MessageType.ERROR,
+            buttons=Gtk.ButtonsType.OK,
+            text=primary,
+        )
+        if secondary:
+            d.format_secondary_text(secondary)
+        d.run()
+        d.destroy()
+
+    def on_quit(self, _w=None):
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        Gtk.main_quit()
+
+
+# --------------------------------------------------------------------------- #
+# Entry point
+# --------------------------------------------------------------------------- #
+def parse_args(argv):
+    p = argparse.ArgumentParser(
+        prog=APP_NAME,
+        description="Simple X11 rectangle GIF screen recorder.",
+    )
+    p.add_argument("-r", "--fps", type=int, default=15,
+                   help="capture/output frames per second (default: 15)")
+    p.add_argument("-q", "--quality", type=int, default=90,
+                   help="gifski quality 1-100 (default: 90)")
+    p.add_argument("-c", "--countdown", type=int, default=3,
+                   help="countdown seconds before recording (0 to disable)")
+    p.add_argument("--cursor", action="store_true",
+                   help="include the mouse cursor in the recording")
+    p.add_argument("-o", "--output-dir", default=os.path.expanduser("~/Pictures"),
+                   help="default folder for the save dialog")
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    opts = parse_args(sys.argv[1:] if argv is None else argv)
+
+    if cairo is None:
+        die("python 'cairo' module not available (install python-cairo).")
+    session = os.environ.get("XDG_SESSION_TYPE", "")
+    if session == "wayland" or os.environ.get("WAYLAND_DISPLAY"):
+        print(f"{APP_NAME}: warning: Wayland session detected; x11grab region "
+              "capture is unreliable. Use an X11/Xorg session.", file=sys.stderr)
+    if not os.environ.get("DISPLAY"):
+        die("no X11 DISPLAY found.")
+
+    require("ffmpeg")
+    require("gifski")
+    require("slop")
+
+    region = select_region()
+    if region is None:
+        die("selection cancelled.", 0)
+
+    bar = ControlBar(opts)
+    bar.set_region(region)
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()
