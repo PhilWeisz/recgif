@@ -2,7 +2,7 @@ pkgbase = recgif
 	pkgdesc = Simple X11 rectangle GIF screen recorder (drag-select, record, export)
 	pkgver = 1.0.1
 	pkgrel = 1
-	url = https://github.com/YOURUSER/recgif
+	url = https://github.com/PhilWeisz/recgif
 	arch = any
 	license = MIT
 	depends = python
@@ -13,7 +13,7 @@ pkgbase = recgif
 	depends = slop
 	depends = gifski
 	optdepends = libnotify: desktop notification when a GIF is saved
-	source = recgif-1.0.1.tar.gz::https://github.com/YOURUSER/recgif/archive/refs/tags/v1.0.1.tar.gz
+	source = recgif-1.0.1.tar.gz::https://github.com/PhilWeisz/recgif/archive/refs/tags/v1.0.1.tar.gz
 	sha256sums = SKIP
 
 pkgname = recgif
