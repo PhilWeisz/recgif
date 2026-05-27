@@ -6,7 +6,8 @@ maintained replacement for the deprecated Peek.
 Drag a rectangle, get a floating toolbar, record, and export a high-quality
 GIF. No daemon, no config, one small Python/GTK script orchestrating the tools
 Arch already does well: [`slop`](https://github.com/naelstrof/slop) for region
-selection, `ffmpeg` for capture, and [`gifski`](https://gif.ski) for encoding.
+selection, `ffmpeg` for capture, and [`gifski`](https://gif.ski) for encoding
+(all three are in the official `extra` repo).
 
 ## How it works
 
@@ -33,9 +34,7 @@ yay -S recgif        # or: paru -S recgif
 ### Manually
 
 ```sh
-sudo pacman -S python python-gobject gtk3 python-cairo ffmpeg slop
-# gifski is in the AUR:
-yay -S gifski
+sudo pacman -S python python-gobject gtk3 python-cairo ffmpeg slop gifski
 install -Dm755 recgif /usr/local/bin/recgif
 ```
 
