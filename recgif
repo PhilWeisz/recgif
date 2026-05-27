@@ -27,6 +27,7 @@ from datetime import datetime
 import gi
 
 gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")  # systems with GTK4 default Gdk to 4.0 otherwise
 from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
 try:
